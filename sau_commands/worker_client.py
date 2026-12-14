@@ -11,7 +11,7 @@ from pathlib import Path
 HOME = Path.home() / ".social-auto-upload"
 JOBS = HOME / "worker_jobs"
 PID_FILE = HOME / "worker.pid"
-REPO = Path(__file__).resolve().parent.parent.parent  # sau_commands/ 的上一级
+REPO = Path(__file__).resolve().parent.parent  # sau_commands/ 的上一级 = 仓库根
 
 
 def worker_alive() -> bool:
