@@ -286,7 +286,11 @@ class YouTubeVideo(BaseVideoUploader):
         page.set_default_timeout(60000)
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
-        await page.goto(UPLOAD_URL, wait_until="domcontentloaded")
+        try:
+            await page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=120000)
+        except Exception:
+            # 代理冷加载慢，domcontentloaded 超时就降级为 commit 后靠后续等待兜底
+            await page.goto(UPLOAD_URL, wait_until="commit", timeout=120000)
         await page.wait_for_timeout(5000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
             await _release_context(context, should_close, page=page)
