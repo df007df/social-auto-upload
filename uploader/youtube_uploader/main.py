@@ -13,6 +13,8 @@ the storage_state is saved. Reuse it afterwards for fully unattended uploads.
 """
 import asyncio
 import subprocess
+import time
+import urllib.request
 from pathlib import Path
 
 from patchright.async_api import Page, Playwright, async_playwright
@@ -24,6 +26,7 @@ from utils.log import youtube_logger
 # 专用 profile = 自动化固定身份：原生登录一次长期使用，不做 cookie 跨指纹重放
 # （小红书已验证：重放到新指纹会触发会话-设备绑定风控，profile 常驻才能长期用）。
 PROFILE = Path.home() / ".social-auto-upload" / "chrome-profile-youtube"
+CDP_URL = "http://127.0.0.1:9222"  # 常驻浏览器调试端口（scripts/yt_resident_browser.py）
 
 try:
     # 国内直连 youtube.com 会超时，且 patchright 启的 chromium 不吃系统代理。
@@ -81,34 +84,69 @@ async def _launch_profile(playwright: Playwright, headless: bool = False):
     )
 
 
+def _cdp_alive() -> bool:
+    try:
+        with urllib.request.urlopen(CDP_URL + "/json/version", timeout=2):
+            return True
+    except Exception:
+        return False
+
+
+async def _acquire_context(playwright: Playwright, headless: bool = False):
+    """冷启动专用 profile。返回 (context, 用完是否要关)。"""
+    if _cdp_alive():
+        raise RuntimeError(
+            "常驻浏览器在 :9222，冷启动会与它争 profile 锁；"
+            "请先关掉常驻窗口，或走 yt_resident_jobs 任务通道")
+    context = await _launch_profile(playwright, headless=headless)
+    return context, True
+
+
+async def _release_context(context, should_close: bool, page=None) -> None:
+    if should_close:
+        await context.close()
+    elif page is not None:
+        # 常驻浏览器只关自己开的任务页；唯一页面时不关（避免把窗口带崩）
+        try:
+            if len(context.pages) > 1:
+                await page.close()
+        except Exception:
+            pass
+
+
+async def _probe_context(context) -> bool:
+    """在给定 context 上做登录态探针：SAPISID cookie + feed/you 服务端重定向。"""
+    cookies = {c["name"] for c in await context.cookies("https://studio.youtube.com")}
+    if "SAPISID" not in cookies and "__Secure-1PAPISID" not in cookies:
+        return False
+    response = await context.request.get(
+        "https://www.youtube.com/feed/you", max_redirects=5)
+    final_url = response.url
+    if "accounts.google.com" in final_url or "/signin" in final_url.lower():
+        return False
+    return response.ok
+
+
 async def cookie_auth(account_file) -> bool:
     """登录态是否仍有效（headless，不开窗）：
     1) profile 里必须有 SAPISID 授权 cookie；
     2) 服务端探针：登录失效时 youtube.com/feed/you 会 302 到 accounts.google.com。
     不依赖 Studio SPA 的 /channel/ 跳转（headless 下它根本不跳）。"""
     async with async_playwright() as playwright:
-        context = await _launch_profile(playwright, headless=True)
+        context, should_close = await _acquire_context(playwright, headless=True)
         try:
-            cookies = {c["name"] for c in await context.cookies("https://studio.youtube.com")}
-            if "SAPISID" not in cookies and "__Secure-1PAPISID" not in cookies:
-                return False
-            response = await context.request.get(
-                "https://www.youtube.com/feed/you", max_redirects=5)
-            final_url = response.url
-            if "accounts.google.com" in final_url or "/signin" in final_url.lower():
-                return False
-            return response.ok
+            return await _probe_context(context)
         except Exception:
             return False
         finally:
-            await context.close()
+            await _release_context(context, should_close)
 
 
 async def youtube_cookie_gen(account_file, headless: bool = False):
     """交互式登录：以专用 profile 开浏览器让用户登录 Google/YouTube，登录进频道页即完成。"""
     async with async_playwright() as playwright:
-        # 登录必须显形，让用户输账号密码/二步验证
-        context = await _launch_profile(playwright, headless=False)
+        # 登录必须显形，让用户输账号密码/二步验证（常驻窗口优先复用）
+        context, should_close = await _acquire_context(playwright, headless=False)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=120000)
         youtube_logger.info(_msg("🔐", "请在弹出的浏览器里登录 Google / YouTube 账号（专用 profile，登录一次长期有效）"))
@@ -128,7 +166,7 @@ async def youtube_cookie_gen(account_file, headless: bool = False):
             youtube_logger.success(_msg("✅", f"YouTube 登录态已保存在专用 profile: {PROFILE}"))
         else:
             youtube_logger.error(_msg("😵", "等待登录超时，未保存登录态"))
-        await context.close()
+        await _release_context(context, should_close)
         return _build_login_result(ok, "logged_in" if ok else "timeout",
                                    "登录成功" if ok else "登录超时", account_file, page.url)
 
@@ -236,16 +274,22 @@ class YouTubeVideo(BaseVideoUploader):
         self.debug = debug
         self.headless = headless
 
-    async def upload(self, playwright: Playwright) -> None:
-        context = await _launch_profile(playwright, headless=self.headless)
-        page = context.pages[0] if context.pages else await context.new_page()
+    async def upload(self, playwright: Playwright, context=None) -> str:
+        """执行完整上传发布；context 为空时自己冷启动。返回视频链接（拿不到则空串）。"""
+        if context is None:
+            context, should_close = await _acquire_context(playwright, headless=self.headless)
+            page = context.pages[0] if context.pages else await context.new_page()
+        else:
+            should_close = False  # 常驻浏览器传入，用完不关窗口，只关任务页
+            page = await context.new_page()
+        video_url = ""
         page.set_default_timeout(60000)
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
         await page.goto(UPLOAD_URL, wait_until="domcontentloaded")
         await page.wait_for_timeout(5000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
-            await context.close()
+            await _release_context(context, should_close, page=page)
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
         # 1) 选择视频文件（新版 Studio 的上传对话框要先点「选择文件」才挂上 input[type=file]）
@@ -351,7 +395,6 @@ class YouTubeVideo(BaseVideoUploader):
             youtube_logger.warning(_msg("🤔", "未找到发布按钮，可能上传未到可发布进度；请在窗口里手动发布"))
         else:
             await page.wait_for_timeout(4000)
-            video_url = ""
             try:
                 link = page.locator("a[href*='youtu.be'], a[href*='watch?v=']").first
                 if await link.count():
@@ -367,7 +410,8 @@ class YouTubeVideo(BaseVideoUploader):
         except Exception:
             pass
         await page.wait_for_timeout(2000)
-        await context.close()
+        await _release_context(context, should_close, page=page)
+        return video_url
 
     async def main(self):
         async with async_playwright() as playwright:

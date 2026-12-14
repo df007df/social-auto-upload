@@ -1,5 +1,8 @@
 """youtube 的命令参数与执行逻辑。"""
 from __future__ import annotations
+import json
+import time
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +15,33 @@ from sau_commands.arguments import (
     resolve_account_file,
     schedule_value,
 )
+
+RESIDENT_CDP = "http://127.0.0.1:9222"
+RESIDENT_JOBS = Path.home() / ".social-auto-upload" / "yt_resident_jobs"
+
+
+def resident_alive() -> bool:
+    try:
+        with urllib.request.urlopen(RESIDENT_CDP + "/json/version", timeout=2):
+            return True
+    except Exception:
+        return False
+
+
+def run_resident_job(job: dict, timeout_s: float = 3000) -> dict:
+    """投递任务给常驻 worker（scripts/yt_resident_browser.py）并等结果。"""
+    RESIDENT_JOBS.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%H%M%S")
+    job_path = RESIDENT_JOBS / f"{stamp}_{job['action']}.job.json"
+    result_path = job_path.with_suffix(".result.json")
+    job_path.write_text(json.dumps(job, ensure_ascii=False))
+    print(f"job submitted to resident browser: {job_path.name}")
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(3)
+        if result_path.exists():
+            return json.loads(result_path.read_text())
+    return {"done": True, "ok": False, "error": "等待常驻 worker 超时"}
 
 
 def register(platform_parsers):
@@ -62,11 +92,34 @@ async def login_youtube_account(account_name: str, headless: bool = False) -> di
 
 async def check_youtube_account(account_name: str) -> bool:
     account_file = resolve_account_file("youtube", account_name)
+    if resident_alive():
+        result = run_resident_job({"action": "check"}, timeout_s=120)
+        return bool(result.get("ok"))
     return await youtube_cookie_auth(str(account_file))
 
 
 async def upload_youtube_video(request: YouTubeVideoUploadRequest) -> Path:
     account_file = resolve_account_file("youtube", request.account_name)
+
+    # 常驻浏览器模式下：整条上传走任务通道，不在本进程开关浏览器
+    if resident_alive():
+        result = run_resident_job({
+            "action": "upload",
+            "title": request.title,
+            "file": str(request.video_file),
+            "desc": request.description,
+            "tags": request.tags,
+            "thumbnail": str(request.thumbnail_file) if request.thumbnail_file else "",
+            "playlist": request.playlist,
+            "visibility": request.visibility,
+            "account_file": str(account_file),
+        })
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "resident upload failed")
+        if result.get("video_url"):
+            print(f"video url: {result['video_url']}")
+        return account_file
+
     is_ready = await youtube_setup(str(account_file), handle=False)
     if not is_ready:
         raise RuntimeError(
