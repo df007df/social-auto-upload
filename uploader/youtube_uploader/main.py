@@ -12,14 +12,18 @@ Login is interactive (Google account, no QR code): the browser opens, the user s
 the storage_state is saved. Reuse it afterwards for fully unattended uploads.
 """
 import asyncio
+import subprocess
 from pathlib import Path
 
 from patchright.async_api import Page, Playwright, async_playwright
 
 from conf import DEBUG_MODE
 from uploader.base_video import BaseVideoUploader
-from utils.base_social_media import set_init_script
 from utils.log import youtube_logger
+
+# 专用 profile = 自动化固定身份：原生登录一次长期使用，不做 cookie 跨指纹重放
+# （小红书已验证：重放到新指纹会触发会话-设备绑定风控，profile 常驻才能长期用）。
+PROFILE = Path.home() / ".social-auto-upload" / "chrome-profile-youtube"
 
 try:
     # 国内直连 youtube.com 会超时，且 patchright 启的 chromium 不吃系统代理。
@@ -47,36 +51,67 @@ def _build_login_result(success, status, message, account_file, current_url=""):
     }
 
 
+def _kill_stale_profile_processes() -> None:
+    """只杀挂着本 profile user-data-dir 的残留 Chrome，不碰主人自己的窗口。
+    （小红书踩实：上一个没退干净时 launch_persistent_context 会卡 profile 锁。）"""
+    try:
+        out = subprocess.run(
+            ["pgrep", "-f", str(PROFILE)], capture_output=True, text=True,
+        ).stdout.split()
+        for pid in out:
+            subprocess.run(["kill", "-9", pid], capture_output=True)
+        if out:
+            youtube_logger.warning(_msg("🔪", f"清理残留 profile 进程: {len(out)} 个"))
+            import time; time.sleep(1)
+    except Exception:
+        pass
+
+
+async def _launch_profile(playwright: Playwright, headless: bool = False):
+    """以专用 profile 启动 Chrome（patchright 裸奔，不加 stealth 注入脚本）。"""
+    _kill_stale_profile_processes()
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    return await playwright.chromium.launch_persistent_context(
+        str(PROFILE),
+        channel="chrome",
+        headless=headless,
+        proxy={"server": YT_PROXY} if YT_PROXY else None,
+        args=["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble"],
+        viewport=None,
+    )
+
+
 async def cookie_auth(account_file) -> bool:
-    """登录态是否仍有效：带 cookie 打开 Studio，没被踢到 Google 登录页且进入了频道页即有效。"""
+    """登录态是否仍有效（headless，不开窗）：
+    1) profile 里必须有 SAPISID 授权 cookie；
+    2) 服务端探针：登录失效时 youtube.com/feed/you 会 302 到 accounts.google.com。
+    不依赖 Studio SPA 的 /channel/ 跳转（headless 下它根本不跳）。"""
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True, channel="chrome")
+        context = await _launch_profile(playwright, headless=True)
         try:
-            context = await browser.new_context(storage_state=account_file)
-            context = await set_init_script(context)
-            page = await context.new_page()
-            await page.goto(STUDIO_URL, wait_until="domcontentloaded")
-            await page.wait_for_timeout(3000)
-            url = page.url
-            if "accounts.google.com" in url or "/signin" in url.lower():
+            cookies = {c["name"] for c in await context.cookies("https://studio.youtube.com")}
+            if "SAPISID" not in cookies and "__Secure-1PAPISID" not in cookies:
                 return False
-            return "/channel/" in url
+            response = await context.request.get(
+                "https://www.youtube.com/feed/you", max_redirects=5)
+            final_url = response.url
+            if "accounts.google.com" in final_url or "/signin" in final_url.lower():
+                return False
+            return response.ok
         except Exception:
             return False
         finally:
-            await browser.close()
+            await context.close()
 
 
 async def youtube_cookie_gen(account_file, headless: bool = False):
-    """交互式登录：开浏览器让用户登录 Google/YouTube，进入频道页后保存 storage_state。"""
+    """交互式登录：以专用 profile 开浏览器让用户登录 Google/YouTube，登录进频道页即完成。"""
     async with async_playwright() as playwright:
         # 登录必须显形，让用户输账号密码/二步验证
-        browser = await playwright.chromium.launch(headless=False, channel="chrome")
-        context = await browser.new_context()
-        context = await set_init_script(context)
-        page = await context.new_page()
-        await page.goto(STUDIO_URL, wait_until="domcontentloaded")
-        youtube_logger.info(_msg("🔐", "请在弹出的浏览器里登录 Google / YouTube 账号，登录后会自动保存"))
+        context = await _launch_profile(playwright, headless=False)
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=120000)
+        youtube_logger.info(_msg("🔐", "请在弹出的浏览器里登录 Google / YouTube 账号（专用 profile，登录一次长期有效）"))
         ok = False
         for _ in range(600):  # 最多等 10 分钟
             if "/channel/" in page.url:
@@ -85,18 +120,22 @@ async def youtube_cookie_gen(account_file, headless: bool = False):
                 break
             await asyncio.sleep(1)
         if ok:
-            await context.storage_state(path=account_file)
-            youtube_logger.success(_msg("✅", f"YouTube 登录态已保存: {account_file}"))
+            # storage_state 只作存在标记/备份，运行时一律走 profile，不重放
+            try:
+                await context.storage_state(path=account_file)
+            except Exception:
+                pass
+            youtube_logger.success(_msg("✅", f"YouTube 登录态已保存在专用 profile: {PROFILE}"))
         else:
             youtube_logger.error(_msg("😵", "等待登录超时，未保存登录态"))
-        await browser.close()
+        await context.close()
         return _build_login_result(ok, "logged_in" if ok else "timeout",
                                    "登录成功" if ok else "登录超时", account_file, page.url)
 
 
 async def youtube_setup(account_file, handle: bool = False, return_detail: bool = False, headless: bool = False):
-    """校验登录态，失效且 handle=True 时拉起交互式登录。"""
-    if not Path(account_file).exists() or not await cookie_auth(account_file):
+    """校验登录态，失效且 handle=True 时拉起交互式登录。登录态以专用 profile 为准。"""
+    if not await cookie_auth(account_file):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "登录态不存在或已失效", account_file)
             return result if return_detail else False
@@ -198,20 +237,15 @@ class YouTubeVideo(BaseVideoUploader):
         self.headless = headless
 
     async def upload(self, playwright: Playwright) -> None:
-        browser = await playwright.chromium.launch(
-            headless=self.headless, channel="chrome",
-            proxy={"server": YT_PROXY} if YT_PROXY else None,
-        )
-        context = await browser.new_context(storage_state=self.account_file)
-        context = await set_init_script(context)
-        page = await context.new_page()
+        context = await _launch_profile(playwright, headless=self.headless)
+        page = context.pages[0] if context.pages else await context.new_page()
         page.set_default_timeout(60000)
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
         await page.goto(UPLOAD_URL, wait_until="domcontentloaded")
         await page.wait_for_timeout(3000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
-            await browser.close()
+            await context.close()
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
         # 1) 选择视频文件
@@ -320,13 +354,13 @@ class YouTubeVideo(BaseVideoUploader):
             await _click_if_present(page, "ytcp-button:has-text('Close'), ytcp-button:has-text('关闭'), #close-button", 8000)
             youtube_logger.success(_msg("🥳", f"发布完成（{self.visibility}）{(' ' + video_url) if video_url else ''}"))
 
-        # 刷新 cookie
+        # 刷新 cookie（profile 常驻即登录态，storage_state 仅作存在标记）
         try:
             await context.storage_state(path=self.account_file)
         except Exception:
             pass
         await page.wait_for_timeout(2000)
-        await browser.close()
+        await context.close()
 
     async def main(self):
         async with async_playwright() as playwright:

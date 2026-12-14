@@ -26,8 +26,23 @@ def _normalize_system(system_name: str | None = None) -> str:
     return system_value
 
 
+def _is_apple_silicon() -> bool:
+    # Rosetta 环境下 platform.machine()/uname 都报 x86_64，用硬件探针识别真机。
+    if _normalize_system() != "macos":
+        return False
+    try:
+        return subprocess.run(
+            ["sysctl", "-n", "hw.optional.arm64"],
+            capture_output=True, text=True,
+        ).stdout.strip() == "1"
+    except Exception:
+        return False
+
+
 def _normalize_machine(machine_name: str | None = None) -> str:
-    machine_value = (machine_name or platform.machine()).strip().lower()
+    if machine_name is None:
+        machine_name = "aarch64" if _is_apple_silicon() else platform.machine()
+    machine_value = (machine_name or "").strip().lower()
     aliases = {
         "amd64": "x86_64",
         "x64": "x86_64",

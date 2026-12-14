@@ -62,8 +62,6 @@ async def login_youtube_account(account_name: str, headless: bool = False) -> di
 
 async def check_youtube_account(account_name: str) -> bool:
     account_file = resolve_account_file("youtube", account_name)
-    if not account_file.exists():
-        return False
     return await youtube_cookie_auth(str(account_file))
 
 
