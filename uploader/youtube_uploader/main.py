@@ -248,9 +248,16 @@ class YouTubeVideo(BaseVideoUploader):
             await context.close()
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
-        # 1) 选择视频文件
+        # 1) 选择视频文件（新版 Studio 的上传对话框要先点「选择文件」才挂上 input[type=file]）
         file_input = page.locator('input[type="file"]').first
-        await file_input.wait_for(state="attached", timeout=180000)
+        for _ in range(24):  # 最多 ~120s
+            if await file_input.count():
+                break
+            if not await _click_if_present(
+                    page, "ytcp-button:has-text('选择文件'), ytcp-button:has-text('Select files')", 5000):
+                await page.wait_for_timeout(5000)
+            await page.wait_for_timeout(2000)
+        await file_input.wait_for(state="attached", timeout=60000)
         await file_input.set_input_files(self.file_path)
 
         # 2) 等详情对话框
