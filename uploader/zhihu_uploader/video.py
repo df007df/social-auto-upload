@@ -180,8 +180,9 @@ class ZhihuVideo:
 
         await fill_zhihu_video_schedule(page, self.schedule)
 
-    async def main(self) -> dict:
-        """只提交一次；页面没有确认本次作品 URL 时记录为 submission_unknown。"""
+    async def main(self, context=None) -> dict:
+        """只提交一次；页面没有确认本次作品 URL 时记录为 submission_unknown。
+        context 传入时（常驻 worker）直接用，不冷启动。"""
         self.validate_upload_args()
         results_dir = self.account_file.parent / "zhihu_results"
         results_dir.mkdir(exist_ok=True)
@@ -198,15 +199,20 @@ class ZhihuVideo:
         result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                executable_path=LOCAL_CHROME_PATH or None, channel="chrome", headless=self.headless,
-            )
-            page = None
-            submitted = False
-            try:
+            if context is None:
+                # 冷启动路径：storage_state 重放（兼容旧流程）
+                browser = await playwright.chromium.launch(
+                    executable_path=LOCAL_CHROME_PATH or None, channel="chrome", headless=self.headless,
+                )
                 context = await browser.new_context(
                     storage_state=str(self.account_file), timezone_id="Asia/Shanghai",
                 )
+                launched = True
+            else:
+                launched = False  # 常驻 worker 传入：profile 常驻即登录态，用完不关窗口
+            page = None
+            submitted = False
+            try:
                 page = await context.new_page()
                 response = await page.goto(ZHIHU_VIDEO_URL, wait_until="domcontentloaded", timeout=45000)
                 if response is not None and response.status >= 400:
@@ -270,4 +276,5 @@ class ZhihuVideo:
                 raise RuntimeError(f"知乎视频阶段={result['status']}，结果文件={result_file}: {exc}") from exc
             finally:
                 result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-                await browser.close()
+                if launched:
+                    await browser.close()

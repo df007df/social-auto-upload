@@ -1103,13 +1103,18 @@ class TencentVideo(TencentBaseUploader):
         # 上传中选的合集会被重置/不绑定（"日志说选了、后台没加"的根因）。
         # 改到 wait_for_upload_complete 之后再选，见 upload()。
 
-    async def upload(self, playwright: Playwright) -> None:
+    async def upload(self, playwright: Playwright, context=None) -> None:
         tencent_logger.info(_msg("🧍", "小人先检查 cookie、视频文件和发布时间"))
         await self.validate_upload_args()
         tencent_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
-        context = await browser.new_context(storage_state=self.account_file)
+        launched = False
+        if context is None:
+            # 冷启动路径：storage_state 重放（兼容旧流程）；
+            # 常驻 worker 传入 context 时：profile 常驻即登录态，用完不关窗口
+            browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+            context = await browser.new_context(storage_state=self.account_file)
+            launched = True
 
         try:
             page = await context.new_page()
@@ -1133,8 +1138,9 @@ class TencentVideo(TencentBaseUploader):
             await context.storage_state(path=self.account_file)
             tencent_logger.success(_msg("🥳", "cookie 更新完毕"))
         finally:
-            await context.close()
-            await browser.close()
+            if launched:
+                await context.close()
+                await browser.close()
 
     async def tencent_upload_video(self):
         async with async_playwright() as playwright:

@@ -12,6 +12,7 @@ from uploader.zhihu_uploader.constants import (
 from uploader.zhihu_uploader.session import check_zhihu_account, login_zhihu_account
 from uploader.zhihu_uploader.verification import verify_zhihu_result
 from uploader.zhihu_uploader.video import ZhihuVideo
+from sau_commands.worker_client import submit_job
 from sau_commands.arguments import (
     SCHEDULE_FORMAT,
     add_runtime_flags,
@@ -72,9 +73,13 @@ async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     account_file = resolve_account_file("zhihu", args.account)
     if args.action == "login":
-        result = await login_zhihu_account(account_file, args.timeout)
+        result = submit_job("zhihu", "login", {"account_file": str(account_file)},
+                            timeout_s=max(args.timeout + 120, 600))
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "知乎登录失败")
     elif args.action == "check":
-        valid = await check_zhihu_account(account_file, args.headless)
+        worker_result = submit_job("zhihu", "check", {"account_file": str(account_file)}, timeout_s=240)
+        valid = bool(worker_result.get("ok"))
         print("valid" if valid else "invalid")
         return 0 if valid else 1
     elif args.action == "verify":
@@ -87,14 +92,21 @@ async def run(args):
         )
         result = await app.main()
     else:
-        app = ZhihuVideo(
-            title=args.title, file_path=args.file, account_file=account_file,
-            description=args.desc, category=args.category,
-            topics=[], video_mark=args.video_mark, show_options=args.show_options,
-            originality=args.originality, schedule=args.schedule,
-            prepare_only=args.prepare_only, upload_timeout=args.upload_timeout,
-            headless=args.headless, debug=args.debug,
-        )
-        result = await app.main()
+        worker_result = submit_job("zhihu", "upload", {
+            "title": args.title,
+            "file": str(args.file),
+            "desc": args.desc,
+            "category": args.category,
+            "video_mark": args.video_mark,
+            "originality": args.originality,
+            "show_options": args.show_options,
+            "prepare_only": args.prepare_only,
+            "upload_timeout": args.upload_timeout,
+            "account_file": str(account_file),
+        }, timeout_s=max(args.upload_timeout + 600, 2400))
+        if not worker_result.get("ok"):
+            raise RuntimeError(worker_result.get("error") or "知乎视频上传失败")
+        result = {"success": True, "status": worker_result.get("status", "published"),
+                  "url": worker_result.get("video_url", "")}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

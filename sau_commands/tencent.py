@@ -10,6 +10,7 @@ from uploader.tencent_uploader.main import (
     cookie_auth as tencent_cookie_auth,
     tencent_setup,
 )
+from sau_commands.worker_client import submit_job
 from sau_commands.arguments import (
     SCHEDULE_FORMAT,
     add_runtime_flags,
@@ -71,48 +72,39 @@ class TencentVideoUploadRequest:
 
 async def login_tencent_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("tencent", account_name)
-    return await tencent_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    result = submit_job("tencent", "login", {"account_file": str(account_file)}, timeout_s=1200)
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error") or "视频号登录失败")
+    print(f"视频号登录成功: {account_file}")
+    return account_file
 
 
 async def check_tencent_account(account_name: str) -> bool:
     account_file = resolve_account_file("tencent", account_name)
-    if not account_file.exists():
-        return False
-    return await tencent_cookie_auth(str(account_file))
+    result = submit_job("tencent", "check", {"account_file": str(account_file)}, timeout_s=180)
+    return bool(result.get("ok"))
 
 
 async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
     account_file = resolve_account_file("tencent", request.account_name)
-    is_ready = await tencent_setup(str(account_file), handle=False)
-    if not is_ready:
-        raise RuntimeError(
-            f"Tencent/WeChat Channels cookie is missing or expired: {account_file}. "
-            f"Run `sau tencent login --account {request.account_name}` first."
-        )
-
-    app = TencentVideo(
-        title=request.title,
-        file_path=str(request.video_file),
-        tags=request.tags,
-        publish_date=request.publish_date,
-        account_file=str(account_file),
-        category=request.category,
-        is_draft=request.is_draft,
-        desc=request.description,
-        thumbnail_path=str(request.thumbnail_file) if request.thumbnail_file else None,
-        thumbnail_landscape_path=(
-            str(request.thumbnail_landscape_file) if request.thumbnail_landscape_file else None
-        ),
-        thumbnail_portrait_path=(
-            str(request.thumbnail_portrait_file) if request.thumbnail_portrait_file else None
-        ),
-        short_title=request.short_title,
-        publish_strategy=request.publish_strategy,
-        debug=request.debug,
-        headless=request.headless,
-        collection_name=request.collection_name,
-    )
-    await app.tencent_upload_video()
+    # 常驻 worker：整条上传走统一任务通道，不在本进程开关浏览器
+    worker_result = submit_job("tencent", "upload", {
+        "title": request.title,
+        "file": str(request.video_file),
+        "desc": request.description,
+        "tags": request.tags,
+        "publish_date": request.publish_date.isoformat() if isinstance(request.publish_date, datetime) else 0,
+        "account_file": str(account_file),
+        "category": request.category,
+        "draft": request.is_draft,
+        "thumbnail": str(request.thumbnail_file) if request.thumbnail_file else "",
+        "thumbnail_landscape": str(request.thumbnail_landscape_file) if request.thumbnail_landscape_file else "",
+        "thumbnail_portrait": str(request.thumbnail_portrait_file) if request.thumbnail_portrait_file else "",
+        "short_title": request.short_title,
+        "collection": request.collection_name,
+    })
+    if not worker_result.get("ok"):
+        raise RuntimeError(worker_result.get("error") or "视频号上传失败")
     return account_file
 
 
