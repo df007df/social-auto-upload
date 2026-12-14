@@ -60,6 +60,31 @@ async def _make_context(p, playwright, headless=False):
     )
 
 
+async def get_context(playwright, contexts: dict, p: str, headless: bool = False):
+    """拿平台浏览器实例；缓存的实例已死（窗口被关/进程被杀）时自动重建。"""
+    ctx = contexts.get(p)
+    if ctx is not None:
+        try:
+            _ = ctx.pages  # 已关闭的 context 访问属性会抛错
+            return ctx
+        except Exception:
+            contexts.pop(p, None)
+    ctx = await _make_context(p, playwright, headless=headless)
+    contexts[p] = ctx
+    return ctx
+
+
+async def _dispatch(playwright, contexts: dict, job: dict, platform, action, result) -> None:
+    if platform == "youtube":
+        await _youtube(playwright, contexts, job, action, result)
+    elif platform == "tencent":
+        await _tencent(playwright, contexts, job, action, result)
+    elif platform == "zhihu":
+        await _zhihu(playwright, contexts, job, action, result)
+    else:
+        result["error"] = f"unknown platform: {platform}"
+
+
 async def handle_job(playwright, contexts: dict, job_path: Path) -> None:
     job = json.loads(job_path.read_text())
     platform = job.get("platform")
@@ -67,14 +92,12 @@ async def handle_job(playwright, contexts: dict, job_path: Path) -> None:
     result_path = job_path.with_suffix(".result.json")
     result = {"done": True, "ok": False}
     try:
-        if platform == "youtube":
-            await _youtube(playwright, contexts, job, action, result)
-        elif platform == "tencent":
-            await _tencent(playwright, contexts, job, action, result)
-        elif platform == "zhihu":
-            await _zhihu(playwright, contexts, job, action, result)
-        else:
-            result["error"] = f"unknown platform: {platform}"
+        await asyncio.wait_for(
+            _dispatch(playwright, contexts, job, platform, action, result),
+            timeout=job.get("job_timeout_s", 2400),  # 兕底防卡死；登录类自带长等待
+        )
+    except asyncio.TimeoutError:
+        result["error"] = "任务处理超时（40 分钟兕底），下次运行再试"
     except Exception as exc:  # 任务失败不拖垮 worker
         result["error"] = str(exc)[:800]
     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2))
@@ -87,10 +110,13 @@ async def handle_job(playwright, contexts: dict, job_path: Path) -> None:
 
 async def _youtube(playwright, contexts, job, action, result):
     if action == "check":
-        if "youtube" in contexts:  # 已有 headed 常驻实例：直接用，避免双开卡 profile 锁
-            result["ok"] = bool(await _probe_context(contexts["youtube"]))
-            return
-        # 否则一次性 headless context（不缓存，留给后续 upload 开 headed 实例）
+        if "youtube" in contexts:
+            try:
+                result["ok"] = bool(await _probe_context(contexts["youtube"]))
+                return
+            except Exception:
+                contexts.pop("youtube", None)  # 缓存实例已死，下面用一次性 headless 重验
+        # 一次性 headless context（不缓存，留给后续 upload 开 headed 实例）
         context = await _make_context("youtube", playwright, headless=True)
         try:
             result["ok"] = bool(await _probe_context(context))
@@ -98,8 +124,7 @@ async def _youtube(playwright, contexts, job, action, result):
             await context.close()
         return
     if action == "upload":
-        if "youtube" not in contexts:
-            contexts["youtube"] = await _make_context("youtube", playwright)
+        context = await get_context(playwright, contexts, "youtube")
         app = YouTubeVideo(
             job["title"], job["file"], job.get("tags", []), job.get("account_file", ""),
             description=job.get("desc", ""),
@@ -120,9 +145,7 @@ async def _youtube(playwright, contexts, job, action, result):
 async def _tencent(playwright, contexts, job, action, result):
     account_file = job.get("account_file", "")
     if action == "login":
-        if "tencent" not in contexts:
-            contexts["tencent"] = await _make_context("tencent", playwright)
-        context = contexts["tencent"]
+        context = await get_context(playwright, contexts, "tencent")
         page = context.pages[0] if context.pages else await context.new_page()
         try:
             await page.goto(TENCENT_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
@@ -148,9 +171,7 @@ async def _tencent(playwright, contexts, job, action, result):
             result["error"] = "等待扫码超时（15 分钟），下次运行再试"
         return
     if action == "check":
-        if "tencent" not in contexts:
-            contexts["tencent"] = await _make_context("tencent", playwright, headless=True)
-        context = contexts["tencent"]
+        context = await get_context(playwright, contexts, "tencent", headless=True)
         page = await context.new_page()
         try:
             await page.goto(TENCENT_UPLOAD_URL, wait_until="domcontentloaded", timeout=60000)
@@ -166,8 +187,7 @@ async def _tencent(playwright, contexts, job, action, result):
             await page.close()
         return
     if action == "upload":
-        if "tencent" not in contexts:
-            contexts["tencent"] = await _make_context("tencent", playwright)
+        context = await get_context(playwright, contexts, "tencent")
         publish_date = job.get("publish_date", 0)
         if isinstance(publish_date, str) and publish_date:
             from datetime import datetime
@@ -196,14 +216,13 @@ async def _zhihu(playwright, contexts, job, action, result):
     account_file = Path(job.get("account_file", ""))
     identity_file = account_file.with_suffix(".identity.json")
     if action == "login":
-        if "zhihu" not in contexts:
-            contexts["zhihu"] = await _make_context("zhihu", playwright)
-        context = contexts["zhihu"]
+        context = await get_context(playwright, contexts, "zhihu")
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(ZHIHU_CREATOR_URL, wait_until="domcontentloaded", timeout=60000)
-        # 等主人在窗口里完成登录（账号密码/验证码），最长 15 分钟
+        # 等主人在窗口里完成登录（账号密码/验证码），默认 15 分钟，可用 login_timeout_ms 调
         try:
-            await page.locator(PROFILE_IMAGE).first.wait_for(state="visible", timeout=900_000)
+            await page.locator(PROFILE_IMAGE).first.wait_for(
+                state="visible", timeout=job.get("login_timeout_ms", 900_000))
         except Exception:
             result["error"] = "等待知乎登录超时（15 分钟），下次运行再试"
             return
@@ -216,9 +235,7 @@ async def _zhihu(playwright, contexts, job, action, result):
         result["identity"] = identity
         return
     if action == "check":
-        if "zhihu" not in contexts:
-            contexts["zhihu"] = await _make_context("zhihu", playwright, headless=True)
-        context = contexts["zhihu"]
+        context = await get_context(playwright, contexts, "zhihu", headless=True)
         page = await context.new_page()
         try:
             await page.goto(ZHIHU_CREATOR_URL, wait_until="domcontentloaded", timeout=60000)
@@ -235,8 +252,7 @@ async def _zhihu(playwright, contexts, job, action, result):
             await page.close()
         return
     if action == "upload":
-        if "zhihu" not in contexts:
-            contexts["zhihu"] = await _make_context("zhihu", playwright)
+        context = await get_context(playwright, contexts, "zhihu")
         app = ZhihuVideo(
             title=job["title"], file_path=job["file"], account_file=account_file,
             description=job.get("desc", ""), category=job.get("category"),

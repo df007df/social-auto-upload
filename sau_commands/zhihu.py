@@ -73,8 +73,10 @@ async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     account_file = resolve_account_file("zhihu", args.account)
     if args.action == "login":
-        result = submit_job("zhihu", "login", {"account_file": str(account_file)},
-                            timeout_s=max(args.timeout + 120, 600))
+        result = submit_job("zhihu", "login", {
+            "account_file": str(account_file),
+            "login_timeout_ms": max(args.timeout, 600) * 1000,
+        }, timeout_s=max(args.timeout + 300, 900))
         if not result.get("ok"):
             raise RuntimeError(result.get("error") or "知乎登录失败")
     elif args.action == "check":
