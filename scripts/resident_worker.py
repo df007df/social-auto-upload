@@ -124,7 +124,15 @@ async def _tencent(playwright, contexts, job, action, result):
             contexts["tencent"] = await _make_context("tencent", playwright)
         context = contexts["tencent"]
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto(TENCENT_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+        try:
+            await page.goto(TENCENT_LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            # 首屏慢/超时不致命：轮询环节自己会等登录完成
+            try:
+                await page.goto(TENCENT_LOGIN_URL, wait_until="commit", timeout=120000)
+            except Exception as exc:
+                result["error"] = f"打开视频号登录页失败: {str(exc)[:200]}"
+                return
         # 等主人扫码：完成 = 上传页可达且无扫码 iframe，最长 15 分钟
         for _ in range(300):
             await asyncio.sleep(3)
