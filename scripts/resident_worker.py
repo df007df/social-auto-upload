@@ -222,7 +222,16 @@ async def _zhihu(playwright, contexts, job, action, result):
     if action == "login":
         context = await get_context(playwright, contexts, "zhihu")
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto(ZHIHU_CREATOR_URL, wait_until="domcontentloaded", timeout=60000)
+        try:
+            await page.goto(ZHIHU_CREATOR_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            # 冷 profile 上 zhihu 的 domcontentloaded 会超时，降级 commit；
+            # 登录与否由下面的 PROFILE_IMAGE 轮询判断，不依赖页面加载完成标志
+            try:
+                await page.goto(ZHIHU_CREATOR_URL, wait_until="commit", timeout=60000)
+            except Exception as exc:
+                result["error"] = f"打开知乎登录页失败: {str(exc)[:200]}"
+                return
         # 等主人在窗口里完成登录（账号密码/验证码），默认 15 分钟，可用 login_timeout_ms 调
         try:
             await page.locator(PROFILE_IMAGE).first.wait_for(
