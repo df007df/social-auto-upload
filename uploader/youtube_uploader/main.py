@@ -243,14 +243,14 @@ class YouTubeVideo(BaseVideoUploader):
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
         await page.goto(UPLOAD_URL, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000)
+        await page.wait_for_timeout(5000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
             await context.close()
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
         # 1) 选择视频文件
         file_input = page.locator('input[type="file"]').first
-        await file_input.wait_for(state="attached", timeout=60000)
+        await file_input.wait_for(state="attached", timeout=180000)
         await file_input.set_input_files(self.file_path)
 
         # 2) 等详情对话框
