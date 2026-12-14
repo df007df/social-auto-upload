@@ -46,16 +46,20 @@ TENCENT_UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 
 
 async def _make_context(p, playwright, headless=False):
-    """按平台 profile 启动持久化 Chrome；youtube 走代理，国内站直连。"""
+    """按平台 profile 启动持久化 Chrome。youtube 走代理；国内站彻底绕过系统代理（--no-proxy-server），
+    不进 clash 链路（实测经 clash 反而慢/挂）。"""
     profile = PROFILES[p]
     profile.mkdir(parents=True, exist_ok=True)
+    args = ["--no-first-run", "--no-default-browser-check",
+            "--disable-session-crashed-bubble"]
+    if p != "youtube":
+        args.append("--no-proxy-server")
     return await playwright.chromium.launch_persistent_context(
         str(profile),
         channel="chrome",
         headless=headless,
         proxy={"server": YT_PROXY} if (YT_PROXY and p == "youtube") else None,
-        args=["--no-first-run", "--no-default-browser-check",
-              "--disable-session-crashed-bubble"],
+        args=args,
         viewport=None,
     )
 
