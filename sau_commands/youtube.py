@@ -85,7 +85,8 @@ async def upload_youtube_video(request: YouTubeVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
     )
-    app.set_publish_date(request.schedule)
+    if request.schedule:
+        raise RuntimeError("YouTube 定时发布暂未实现，请用立即发布")
     await app.main()
     return account_file
 
