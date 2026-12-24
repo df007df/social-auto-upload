@@ -270,7 +270,19 @@ class WechatArticle:
         await expect(file_input).to_have_count(1, timeout=15000)
         await file_input.set_input_files(str(self.cover))
         await page.get_by_text(self.cover.name, exact=False).first.wait_for(state="visible", timeout=30000)
-        await page.get_by_role("button", name="确定", exact=True).last.click()
+        # 图片库弹窗的确认按钮是「下一步」（2026-12-25 实测，非"确定"）；保留"确定"兜底
+        clicked_next = False
+        for text in ("下一步", "确定"):
+            btn = page.get_by_text(text, exact=True).last
+            try:
+                if await btn.count():
+                    await btn.click(timeout=8000)
+                    clicked_next = True
+                    break
+            except Exception:
+                continue
+        if not clicked_next:
+            raise RuntimeError("图片库弹窗未找到确认按钮（下一步/确定）")
         # 封面裁剪确认弹窗；不同账号可能不出现，仅在出现时点击。
         try:
             confirm = page.get_by_role("button", name="确认", exact=True)
