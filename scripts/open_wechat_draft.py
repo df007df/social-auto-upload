@@ -62,17 +62,20 @@ async def main() -> None:
             await page.goto(url, wait_until="commit", timeout=60000)
         except Exception:
             await page.evaluate("u => { window.location.href = u; }", url)
-        try:
-            await page.locator(TITLE_EDITOR).first.wait_for(state="visible", timeout=240000)
-            print("草稿编辑器已打开:", flush=True)
-            print("  标题:", await page.locator(TITLE_EDITOR).first.inner_text(), flush=True)
+        if "action=edit" in page.url:
             try:
-                print("  账号:", (await read_wechat_identity(page))["nickname"], flush=True)
-            except Exception:
-                pass
-            print("  提示：点右下角「预览」可生成手机预览二维码。", flush=True)
-        except Exception as exc:
-            print("⚠️ 表单未在预期时间内出现，窗口仍保留供人工查看:", str(exc)[:160], flush=True)
+                await page.locator(TITLE_EDITOR).first.wait_for(state="visible", timeout=240000)
+                print("草稿编辑器已打开:", flush=True)
+                print("  标题:", await page.locator(TITLE_EDITOR).first.inner_text(), flush=True)
+                try:
+                    print("  账号:", (await read_wechat_identity(page))["nickname"], flush=True)
+                except Exception:
+                    pass
+                print("  提示：点右下角「预览」可生成手机预览二维码。", flush=True)
+            except Exception as exc:
+                print("⚠️ 表单未在预期时间内出现，窗口仍保留供人工查看:", str(exc)[:160], flush=True)
+        else:
+            print("页面已打开（非编辑页，跳过表单等待）:", page.url[:90], flush=True)
         # 窗口留着，直到所有页面被关闭
         while True:
             await asyncio.sleep(3)
