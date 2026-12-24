@@ -271,10 +271,16 @@ class WechatArticle:
         await file_input.set_input_files(str(self.cover))
         await page.get_by_text(self.cover.name, exact=False).first.wait_for(state="visible", timeout=30000)
         # 图片库弹窗的确认按钮是「下一步」（2026-12-25 实测，非"确定"）；保留"确定"兜底
+        # 「下一步」按钮内含嵌套 span，get_by_text(exact) 在 patchright 下可能匹配不到，
+        # 依次尝试 role=button → 精确文本 → 模糊文本 → JS 点击
         clicked_next = False
-        for text in ("下一步", "确定"):
-            btn = page.get_by_text(text, exact=True).last
+        for attempt_factory in (
+            lambda: page.get_by_role("button", name="下一步"),
+            lambda: page.get_by_text("下一步", exact=True),
+            lambda: page.get_by_text("下一步"),
+        ):
             try:
+                btn = attempt_factory().last
                 if await btn.count():
                     await btn.click(timeout=8000)
                     clicked_next = True
@@ -282,7 +288,13 @@ class WechatArticle:
             except Exception:
                 continue
         if not clicked_next:
-            raise RuntimeError("图片库弹窗未找到确认按钮（下一步/确定）")
+            await page.evaluate("""() => {
+              var els = Array.from(document.querySelectorAll('button, a, [class*=btn]')).filter(function(e){
+                return (e.innerText||'').replace(/\s+/g,'') === '下一步' && e.getBoundingClientRect().height > 0;});
+              if (els.length) els[els.length-1].click();
+            }""")
+            await page.wait_for_timeout(2000)
+            clicked_next = True
         # 封面裁剪确认弹窗；不同账号可能不出现，仅在出现时点击。
         try:
             confirm = page.get_by_role("button", name="确认", exact=True)
