@@ -241,7 +241,15 @@ class WechatArticle:
                 token = await read_wechat_token(page)
                 result["token_prefix"] = token[:4] + "***"
                 article_url = build_article_url(token)
-                response = await page.goto(article_url, wait_until="domcontentloaded", timeout=45000)
+                try:
+                    response = await page.goto(article_url, wait_until="domcontentloaded", timeout=45000)
+                except Exception:
+                    # 编辑器页同步资源多，冷启动 domcontentloaded 常超 45s；
+                    # 降级 commit（登录与否由后面的账号一致性校验兜底）
+                    try:
+                        response = await page.goto(article_url, wait_until="commit", timeout=45000)
+                    except Exception as exc:
+                        raise RuntimeError(f"打开微信公众号图文编辑器失败: {str(exc)[:200]}") from exc
                 if response is not None and response.status >= 400:
                     raise RuntimeError(f"微信公众号图文编辑器访问失败，HTTP {response.status}")
                 if await read_wechat_identity(page) != self.identity:
