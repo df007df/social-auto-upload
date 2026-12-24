@@ -24,8 +24,12 @@ from uploader.wechat_uploader.session import (
 )
 
 
-TITLE_EDITOR = '.title-editor__input .ProseMirror, #title-editor .ProseMirror, .title-editor__input'
-BODY_EDITOR = '#ueditor_0 .ProseMirror, .ProseMirror[contenteditable="true"]'
+# 2026-12-24 实测 DOM：标题是 <div class="title-editor__input"><div contenteditable class="ProseMirror">，
+# 正文是 #ueditor_0 .view.rich_media_content > .ProseMirror。
+# 选择器不能带裸 .title-editor__input（不可编辑的壳，且 DOM 顺序在前会被 .first 命中），
+# 也不能带全局 .ProseMirror[contenteditable]（会先命中标题，正文有被填进标题的风险）。
+TITLE_EDITOR = '.title-editor__input .ProseMirror, #title-editor .ProseMirror, .title-editor__input [contenteditable="true"]'
+BODY_EDITOR = '#ueditor_0 .ProseMirror, #ueditor_0 .view.rich_media_content [contenteditable="true"]'
 DIGEST_INPUT = '#js_description'
 
 
@@ -121,8 +125,8 @@ class WechatArticle:
         await title.click()
         await title.press("ControlOrMeta+A")
         await title.fill(self.title)
-        await expect(page.locator('#title, input[name="title"]').first).to_have_value(
-            self.title, timeout=15000)
+        # 新版标题是 ProseMirror contenteditable，不是 input；读回用文本而不是 value
+        await expect(title).to_contain_text(self.title, timeout=15000)
 
         if self.digest:
             digest = page.locator(DIGEST_INPUT)
