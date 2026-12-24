@@ -232,11 +232,40 @@ class WechatArticle:
         """通过图片库上传独立封面；封面为可选项，失败时明确报错。"""
         if self.cover is None:
             return
+        # 首次进入编辑器的功能引导弹窗会盖住封面框，先关掉（可能连续多张）
+        for _ in range(4):
+            dlg = page.locator(".weui-desktop-dialog__wrp.education-dialog:visible")
+            if not await dlg.count():
+                break
+            try:
+                await page.evaluate("""() => {
+                  var btns = Array.from(document.querySelectorAll('a,button')).filter(function(e){
+                    var t=(e.innerText||'').trim();
+                    return ['我知道了','知道了','开始使用','关闭','下次再说'].indexOf(t)>-1;});
+                  if (btns.length) btns[0].click(); }""")
+            except Exception:
+                await page.keyboard.press("Escape")
+            await page.wait_for_timeout(1200)
         # 封面 "+" 框用真实鼠标点击才会弹出选图菜单；DOM click 实测无效。
         cover_box = page.locator('.appmsg_cover, .cover, [class*="cover_area"]').first
-        await cover_box.click(position={"x": 20, "y": 20})
+        try:
+            await cover_box.click(position={"x": 20, "y": 20}, timeout=10000)
+        except Exception:
+            # 被浮层遮挡时降级 JS 点击（菜单项本身用 JS 点击也能弹出）
+            await page.evaluate("""() => {
+              var el = document.querySelector('.appmsg_cover, .cover, [class*="cover_area"]');
+              if (el) { el.scrollIntoView({block:'center'}); el.click(); } }""")
+        await page.wait_for_timeout(1500)
         # 菜单里有隐藏的重复项，严格模式会报"resolved to N elements"，取第一个可点的
-        await page.get_by_text("从图片库选择", exact=True).first.click()
+        try:
+            await page.get_by_text("从图片库选择", exact=True).first.click(timeout=8000)
+        except Exception:
+            # 仍被挡时用 JS 点菜单项
+            await page.evaluate("""() => {
+              var els = Array.from(document.querySelectorAll('a,li')).filter(function(e){
+                return (e.innerText||'').trim()==='从图片库选择' && e.getBoundingClientRect().height>0;});
+              if (els.length) els[els.length-1].click(); }""")
+            await page.wait_for_timeout(1500)
         file_input = page.locator('.js_upload_btn_container input[type="file"]').first
         await expect(file_input).to_have_count(1, timeout=15000)
         await file_input.set_input_files(str(self.cover))
