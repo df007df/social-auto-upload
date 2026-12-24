@@ -114,7 +114,9 @@ def format_str_for_short_title(origin_title: str) -> str:
 async def cookie_auth(account_file):
     account_file = _resolve_account_file(account_file)
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
+        # 视频号前端对 headless 浏览器会跳回登录页（无头=未登录），校验必须用有头，
+        # 否则误报 cookie 失效、上传流程根本不会开始（2026-12-16 复现）。
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=False))
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)

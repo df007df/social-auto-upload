@@ -110,8 +110,12 @@ class ZhihuVideo:
             raise RuntimeError("知乎候选为空或重复，无法安全生成选择菜单")
         return {"category": categories, "video_mark": marks}
 
-    async def select_option(self, label: str, value: str | None, choices: list[str]) -> str:
-        """终端显示实际候选并按编号选择；脚本调用只能使用本次菜单中存在的值。"""
+    async def select_option(self, label: str, value: str | None, choices: list[str] | None) -> str:
+        """终端显示实际候选并按编号选择；脚本调用只能使用本次菜单中存在的值。
+
+        choices=None 表示调用方已显式指定 value 且不需要枚举菜单（跳过菜单校验）。"""
+        if value is not None and choices is None:
+            return value
         if value is not None:
             if value not in choices:
                 raise ValueError(f"{label}必须为: {'、'.join(choices)}")
@@ -130,8 +134,18 @@ class ZhihuVideo:
         """只选择已核对的实时菜单值，选择后读回表单。"""
         field = page.locator(".VideoUploadForm-item").filter(has=page.get_by_text("所属领域", exact=True))
         control = field.get_by_role("combobox")
-        await control.click()
-        await page.locator(".VideoUploadForm-selectList:visible").get_by_role("option", name=self.category, exact=True).click()
+        # 展开的下拉列表会盖住 combobox 本身，Playwright 的遮挡检查会让 click 一直超时；
+        # force=True 跳过该检查（下拉实际已被点开）。
+        try:
+            await control.click(timeout=10000, force=True)
+        except Exception as exc:
+            raise RuntimeError(f"打开所属领域下拉失败: {exc}") from exc
+        option = page.locator(".VideoUploadForm-selectList:visible").get_by_role("option", name=self.category, exact=True)
+        try:
+            await option.scroll_into_view_if_needed(timeout=10000)
+        except Exception:
+            pass  # 列表内滚动由菜单自身处理，失败不阻塞
+        await option.click(timeout=15000, force=True)
         await expect(control).to_contain_text(self.category)
         mark_field = page.locator(".VideoUploadForm-item").filter(has=page.get_by_text("视频标记", exact=True))
         await mark_field.get_by_role("button", name="选择视频标记", exact=True).click()
@@ -227,13 +241,19 @@ class ZhihuVideo:
                 result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 # 表单在素材选择后才出现；候选来自该账号、该素材的实际页面。
                 await expect(page.get_by_text("上传成功", exact=True)).to_be_visible(timeout=self.upload_timeout * 1000)
-                choices = await self.video_options(page)
-                result["options"] = choices
-                if self.show_options:
-                    result["status"] = "options_listed"
-                    return result
-                self.category = await self.select_option("所属领域", self.category, choices["category"])
-                self.video_mark = await self.select_option("视频标记", self.video_mark, choices["video_mark"])
+                # category/video_mark 都已显式指定时跳过菜单枚举：枚举要点开被下拉盖住的
+                # combobox（遮挡检查必超时），且这两个值不依赖菜单内容。
+                if self.show_options or self.category is None or self.video_mark is None:
+                    choices = await self.video_options(page)
+                    result["options"] = choices
+                    if self.show_options:
+                        result["status"] = "options_listed"
+                        return result
+                    self.category = await self.select_option("所属领域", self.category, choices["category"])
+                    self.video_mark = await self.select_option("视频标记", self.video_mark, choices["video_mark"])
+                else:
+                    self.category = await self.select_option("所属领域", self.category, None)
+                    self.video_mark = await self.select_option("视频标记", self.video_mark, None)
                 result.update(category=self.category, video_mark=self.video_mark)
                 await self.fill_video_form(page)
                 if await read_zhihu_identity(page) != self.identity:

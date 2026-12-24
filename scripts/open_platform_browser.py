@@ -30,7 +30,8 @@ async def main(platform: str) -> None:
             str(profile),
             channel="chrome",
             headless=False,
-            args=["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble"],
+            args=["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble"]
+                 + ([] if platform == "youtube" else ["--no-proxy-server"]),
             viewport=None,  # 跟随窗口大小，放大窗口页面跟着渲染
         )
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
