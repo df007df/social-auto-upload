@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -41,6 +42,9 @@ NICKNAME_SELECTORS = (
     ".account_nickname",
     "#account_nickname",
     ".weui-desktop-dropdown__button .weui-desktop-account__nickname",
+    "[class*='nickname']",
+    ".weui-desktop-account__info",
+    ".weui-desktop-account",
 )
 
 
@@ -57,23 +61,35 @@ def wechat_token_from_url(url: str) -> str | None:
     return token if re.fullmatch(r"\d{5,15}", token or "") else None
 
 
-async def read_wechat_identity(page: Page) -> dict:
-    """读取后台当前账号昵称，作为本地会话绑定信息。"""
-    for selector in NICKNAME_SELECTORS:
-        locator = page.locator(selector)
-        if await locator.count() < 1:
-            continue
+async def read_wechat_identity(page: Page, wait_s: float = 30.0) -> dict:
+    """读取后台当前账号昵称，作为本地会话绑定信息。
+
+    登录后 URL 立刻带 token，但右上角账号区是前端异步渲染的，
+    这里轮询等待昵称出现（2026-12-24 实测：首次登录读不到昵称导致整个登录失败）。
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        for selector in NICKNAME_SELECTORS:
+            locator = page.locator(selector)
+            try:
+                if await locator.count() < 1:
+                    continue
+                name = (await locator.first.inner_text(timeout=3000)).strip()
+            except Exception:
+                continue
+            if name and name not in {"账号", "未登录"}:
+                return {"nickname": name}
+        # 部分后台把昵称放在 title 里，例如「公众号后台 - 昵称」。
         try:
-            name = (await locator.first.inner_text(timeout=3000)).strip()
+            title = (await page.title()).strip()
         except Exception:
-            continue
-        if name:
-            return {"nickname": name}
-    # 部分后台把昵称放在 title 里，例如「公众号后台 - 昵称」。
-    title = (await page.title()).strip()
-    match = re.search(r"后台\s*[-－—]\s*(.+)$", title)
-    if match and match.group(1).strip():
-        return {"nickname": match.group(1).strip()}
+            title = ""
+        match = re.search(r"后台\s*[-－—]\s*(.+)$", title)
+        if match and match.group(1).strip():
+            return {"nickname": match.group(1).strip()}
+        if time.monotonic() >= deadline:
+            break
+        await page.wait_for_timeout(1000)
     raise RuntimeError("微信公众号后台没有可读取的账号昵称，无法绑定当前会话")
 
 
@@ -106,7 +122,20 @@ async def login_wechat_account(account_file: str | Path, timeout: int = 600) -> 
             token = wechat_token_from_url(page.url)
             if token is None:
                 raise RuntimeError("微信公众号后台 URL 缺少有效 token，请重新登录")
-            identity = await read_wechat_identity(page)
+            try:
+                identity = await read_wechat_identity(page)
+            except Exception:
+                # 留证据：HTML + 截图，便于按站点改版修昵称选择器
+                evidence_dir = account_file.parent / "wechat_results"
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                try:
+                    (evidence_dir / f"{stamp}-identity.html").write_text(
+                        await page.content(), encoding="utf-8")
+                    await page.screenshot(path=str(evidence_dir / f"{stamp}-identity.png"))
+                except Exception:
+                    pass
+                raise
             binding = account_file.with_suffix(".identity.json")
             if binding.exists() and load_wechat_identity(account_file)["nickname"] != identity["nickname"]:
                 raise RuntimeError("当前公众号账号与已绑定账号不同，请使用新的 --account")
