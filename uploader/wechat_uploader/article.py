@@ -275,8 +275,18 @@ class WechatArticle:
                 token = await read_wechat_token(page)
                 result["token_prefix"] = token[:4] + "***"
                 article_url = build_article_url(token)
-                from uploader.wechat_uploader.session import _goto_tolerant
-                response = await _goto_tolerant(page, article_url)
+                # 编辑器导航会间歇性卡住（同一 URL curl 0.6s 返回，Chrome 侧 goto/commit 超时），
+                # 重试 3 次后改用 JS 导航；页面是否可用由下面的标题编辑器可见性判定。
+                response = None
+                for attempt in range(3):
+                    try:
+                        response = await page.goto(article_url, wait_until="commit", timeout=60000)
+                        break
+                    except Exception:
+                        if attempt == 2:
+                            await page.evaluate("u => { window.location.href = u; }", article_url)
+                        else:
+                            await page.wait_for_timeout(2000)
                 if response is not None and response.status >= 400:
                     raise RuntimeError(f"微信公众号图文编辑器访问失败，HTTP {response.status}")
                 # 编辑器页有阻塞的同步脚本，DOMContentLoaded 长时间不触发（实测 commit 后
@@ -361,9 +371,12 @@ class WechatArticle:
                 elif result["status"] == "preparing":
                     result["status"] = "failed_before_submit"
                 if self.debug and page is not None:
-                    screenshot = result_file.with_suffix(".error.png")
-                    await page.screenshot(path=str(screenshot), full_page=True)
-                    result["screenshot"] = str(screenshot)
+                    try:
+                        screenshot = result_file.with_suffix(".error.png")
+                        await page.screenshot(path=str(screenshot), full_page=True)
+                        result["screenshot"] = str(screenshot)
+                    except Exception:
+                        pass  # 截图失败不掩盖真实错误
                 raise RuntimeError(f"微信公众号阶段={result['status']}，结果文件={result_file}: {exc}") from exc
             finally:
                 result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
