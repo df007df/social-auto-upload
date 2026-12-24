@@ -385,8 +385,29 @@ class WechatArticle:
                     return result
 
                 # 发表后依次处理创作来源声明、发表方式与群发确认；每步只点一次。
-                publish = page.get_by_role("button", name="发表", exact=True).last
-                await expect(publish).to_be_enabled(timeout=30000)
+                # 新版编辑器的"发表"是带样式的自定义元素，role=button 匹配不到；
+                # 依次 role → 精确文本 → JS 兜底
+                publish_found = False
+                for factory in (
+                    lambda: page.get_by_role("button", name="发表", exact=True),
+                    lambda: page.get_by_text("发表", exact=True),
+                ):
+                    try:
+                        publish = factory().last
+                        if await publish.count():
+                            await publish.click(timeout=10000)
+                            publish_found = True
+                            break
+                    except Exception:
+                        continue
+                if not publish_found:
+                    await page.evaluate("""() => {
+                      var els = Array.from(document.querySelectorAll('button, a, span, div')).filter(function(e){
+                        var t = (e.innerText||'').replace(/\s+/g,'');
+                        return t === '发表' && e.getBoundingClientRect().height > 0;});
+                      if (els.length) els[els.length-1].click();
+                    }""")
+                result["status"] = "submission_unknown"
                 result["status"] = "submission_unknown"
                 result_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 await publish.click()
