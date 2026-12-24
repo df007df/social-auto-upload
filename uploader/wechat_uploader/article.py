@@ -295,7 +295,8 @@ class WechatArticle:
             }""")
             await page.wait_for_timeout(2000)
             clicked_next = True
-        # 封面裁剪确认弹窗（编辑封面）；确认按钮在弹窗下方需滚动，用 JS 扫可见按钮
+        # 封面裁剪确认弹窗（编辑封面）很高，确认按钮在视口下方；枚举全页匹配（不按视口过滤），
+        # scrollIntoView 后点击。
         for _ in range(3):
             r = await page.evaluate("""() => {
               var texts = ['确认','完成','保存','确定'];
@@ -303,16 +304,19 @@ class WechatArticle:
                 var t = (e.innerText||'').trim();
                 if (texts.indexOf(t) === -1) return false;
                 var r = e.getBoundingClientRect();
-                return r.width > 0 && r.height > 0 && r.y >= 0 && r.y < window.innerHeight;
+                return r.width > 0 && r.height > 0;
               });
-              if (!els.length) return 'not-found';
-              var e = els[els.length - 1];
-              e.scrollIntoView({block: 'center'});
-              e.click();
-              return e.innerText.trim();
+              if (!els.length) return [];
+              return els.map(function(e){
+                var rr = e.getBoundingClientRect();
+                return {t: e.innerText.trim(), x: Math.round(rr.x), y: Math.round(rr.y)};
+              }).slice(0, 8);
             }""")
-            if r == "not-found":
+            if not r or r == "not-found":
+                print("裁剪确认按钮未找到", flush=True)
                 break
+            print("候选确认按钮:", json.dumps(r, ensure_ascii=False), flush=True)
+            await page.evaluate("""(el) => { el.scrollIntoView({block:'center'}); el.click(); }""", r[-1])
             await page.wait_for_timeout(2500)
 
     async def main(self) -> dict:
