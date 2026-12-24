@@ -413,31 +413,25 @@ class WechatArticle:
                 await publish.click()
 
                 # 创作来源声明：按用户选择处理，不擅自替作者声明原创。
-                try:
-                    declare = page.get_by_role("button", name=re.compile("声明|原创|不声明|无需声明"))
-                    if await declare.count() and await declare.first.is_visible(timeout=5000):
-                        if self.originality == "original":
-                            await page.get_by_role("button", name=re.compile("声明原创")).first.click()
-                        else:
-                            await page.get_by_role("button", name=re.compile("无需声明|不声明")).first.click()
-                except Exception:
-                    pass
-
-                # 发表方式弹窗：群发通知开关按 --broadcast 决定。
-                try:
-                    if await page.get_by_text("发表方式", exact=False).count():
-                        if self.broadcast:
-                            toggle = page.locator('.weui-desktop-switch, [role="switch"]').first
-                            if await toggle.count() and "on" not in (await toggle.get_attribute("class") or ""):
-                                await toggle.click()
-                        await page.get_by_role("button", name="发表", exact=True).last.click()
-                        # 已开启群发通知的二次确认。
-                        continue_btn = page.get_by_role("button", name=re.compile("继续发表"))
-                        if await continue_btn.count() and await continue_btn.last.is_visible(timeout=5000):
-                            await continue_btn.last.click()
-                except Exception:
-                    pass
-
+                # 声明/群发/扫码等人工环节交给管理员在窗口内完成（2026-12-24：
+                # 自动点击声明弹窗按钮不可靠——多个隐藏重复项+遮挡，改成人工收尾）。
+                if self.originality == "original":
+                    try:
+                        await page.evaluate("""() => {
+                          var els = Array.from(document.querySelectorAll('a,button,span,div')).filter(function(e){
+                            var t = (e.innerText||'').replace(/\s+/g,'');
+                            return t === '去声明' && e.getBoundingClientRect().height > 0;});
+                          if (els.length) els[els.length-1].click();
+                        }""")
+                    except Exception:
+                        pass
+                print("请在浏览器窗口内完成：①（若弹创作来源声明）声明原创的表单；"
+                      "②再点一次「发表」；③群发确认；④管理员微信扫码。"
+                      "全部完成后关闭窗口，脚本退出。", flush=True)
+                while True:
+                    await page.wait_for_timeout(3000)
+                    if not [p2 for p2 in context.pages if not p2.is_closed()]:
+                        break
                 submitted = True
                 # 管理员扫码验证：检测到二维码后暂停等待，超时则如实报告未知。
                 try:
