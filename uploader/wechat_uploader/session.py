@@ -112,7 +112,7 @@ async def login_wechat_account(account_file: str | Path, timeout: int = 600) -> 
         try:
             context = await browser.new_context(timezone_id="Asia/Shanghai")
             page = await context.new_page()
-            await page.goto(WECHAT_HOME_URL, wait_until="domcontentloaded", timeout=45000)
+            await _goto_tolerant(page, WECHAT_HOME_URL)
             print("请在打开的 Chrome 中用管理员微信扫码登录公众号后台；账号密码与二维码都在网页上。", flush=True)
             # 登录完成后后台会带 token 跳到 /cgi-bin/home；只等昵称元素不足以证明会话可用。
             await expect(page).to_have_url(
@@ -159,7 +159,7 @@ async def check_wechat_account(account_file: str | Path, headless: bool = True) 
         try:
             context = await browser.new_context(storage_state=str(account_file), timezone_id="Asia/Shanghai")
             page = await context.new_page()
-            response = await page.goto(WECHAT_HOME_URL, wait_until="domcontentloaded", timeout=45000)
+            response = await _goto_tolerant(page, WECHAT_HOME_URL)
             if response is not None and response.status >= 400:
                 raise RuntimeError(f"微信公众号后台访问失败，HTTP {response.status}")
             await page.wait_for_load_state("domcontentloaded")
@@ -173,9 +173,17 @@ async def check_wechat_account(account_file: str | Path, headless: bool = True) 
             await browser.close()
 
 
+async def _goto_tolerant(page: Page, url: str, timeout: int = 45000):
+    """公众号页面同步资源多，domcontentloaded 冷启动常超时；降级 commit 重试一次。"""
+    try:
+        return await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except Exception:
+        return await page.goto(url, wait_until="commit", timeout=timeout)
+
+
 async def read_wechat_token(page: Page) -> str:
     """打开后台首页并返回当前会话 token；失效则明确报错。"""
-    response = await page.goto(WECHAT_HOME_URL, wait_until="domcontentloaded", timeout=45000)
+    response = await _goto_tolerant(page, WECHAT_HOME_URL)
     if response is not None and response.status >= 400:
         raise RuntimeError(f"微信公众号后台访问失败，HTTP {response.status}")
     if wechat_is_login_url(page.url):
