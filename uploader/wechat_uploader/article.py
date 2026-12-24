@@ -306,17 +306,22 @@ class WechatArticle:
                 var r = e.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               });
-              if (!els.length) return [];
-              return els.map(function(e){
+              if (!els.length) return {found: false, candidates: []};
+              var info = els.map(function(e){
                 var rr = e.getBoundingClientRect();
                 return {t: e.innerText.trim(), x: Math.round(rr.x), y: Math.round(rr.y)};
               }).slice(0, 8);
+              var e = els[els.length - 1];
+              e.scrollIntoView({block: 'center'});
+              e.click();
+              return {found: true, clicked: info, clickedWhat: e.innerText.trim()};
             }""")
-            if not r or r == "not-found":
+            cands = r.get("candidates", [])
+            print("候选确认按钮:", json.dumps(cands, ensure_ascii=False), flush=True)
+            if not r.get("found"):
                 print("裁剪确认按钮未找到", flush=True)
                 break
-            print("候选确认按钮:", json.dumps(r, ensure_ascii=False), flush=True)
-            await page.evaluate("""(el) => { el.scrollIntoView({block:'center'}); el.click(); }""", r[-1])
+            print("已点击:", r.get("clickedWhat"), flush=True)
             await page.wait_for_timeout(2500)
 
     async def main(self) -> dict:
