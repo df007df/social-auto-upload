@@ -13,11 +13,26 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 HOME = Path.home() / ".social-auto-upload"
-REPO = Path(__file__).resolve().parent.parent
+
+
+def _find_repo() -> Path:
+    """定位仓库根：环境变量 > 脚本所在目录（仓库内）> 默认安装路径。"""
+    env = os.environ.get("SAU_REPO")
+    if env and Path(env).is_dir():
+        return Path(env)
+    here = Path(__file__).resolve().parent.parent
+    if (here / "pyproject.toml").is_file():
+        return here
+    default = Path.home() / "work/code/social-auto-upload"
+    return default if default.is_dir() else here
+
+
+REPO = _find_repo()
 COOKIES = REPO / "cookies"
 
 # 平台 → (profile 目录名, 账号文件前缀, 期望出现的 cookie 域名片段)
