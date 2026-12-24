@@ -21,15 +21,17 @@ HOME = Path.home() / ".social-auto-upload"
 
 
 def _find_repo() -> Path:
-    """定位仓库根：环境变量 > 脚本所在目录（仓库内）> 默认安装路径。"""
+    """定位仓库根：环境变量 SAU_REPO > 脚本所在目录（仓库内）。
+
+    都找不到时报错退出（不在技能文档里写死任何机器路径）。"""
     env = os.environ.get("SAU_REPO")
     if env and Path(env).is_dir():
         return Path(env)
     here = Path(__file__).resolve().parent.parent
     if (here / "pyproject.toml").is_file():
         return here
-    default = Path.home() / "work/code/social-auto-upload"
-    return default if default.is_dir() else here
+    print("❌ 无法定位 sau 仓库根：请设置 SAU_REPO=<sau 仓库根>，或在仓库内运行本脚本")
+    raise SystemExit(1)
 
 
 REPO = _find_repo()
