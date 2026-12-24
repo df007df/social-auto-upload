@@ -36,6 +36,36 @@ def build_article_url(token: str) -> str:
             f"&createType=0&token={token}&lang=zh_CN")
 
 
+async def close_education_dialogs(page: Page, rounds: int = 4) -> None:
+    """关闭编辑器首次进入时的功能引导弹窗（education-dialog 会盖住标题输入区，
+    且可能连续弹多张）。没有按钮时按 Escape 兜底。"""
+    for _ in range(rounds):
+        dlg = page.locator(".weui-desktop-dialog__wrp.education-dialog:visible")
+        if not await dlg.count():
+            return
+        clicked = False
+        for text in ("知道了", "我知道了", "开始使用", "关闭", "下次再说"):
+            btn = dlg.first.get_by_role("button", name=text)
+            try:
+                if await btn.count():
+                    await btn.first.click(timeout=3000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            fallback = dlg.first.locator(".weui-desktop-btn_primary, .weui-desktop-icon-close").first
+            try:
+                if await fallback.count():
+                    await fallback.click(timeout=3000)
+                    clicked = True
+            except Exception:
+                pass
+        if not clicked:
+            await page.keyboard.press("Escape")
+        await page.wait_for_timeout(1200)
+
+
 class WechatArticle:
     """按原稿填写图文并核对；发表只触发一次，扫码验证交给管理员。"""
 
@@ -249,6 +279,7 @@ class WechatArticle:
                 # ~98s 才挂载表单），不能等 load 事件，直接长超时等标题编辑器出现；
                 # 账号一致性校验放在表单挂载之后（昵称此时才渲染）。
                 await expect(page.locator(TITLE_EDITOR).first).to_be_visible(timeout=240000)
+                await close_education_dialogs(page)
                 if await read_wechat_identity(page) != self.identity:
                     raise RuntimeError("微信公众号编辑器账号与本地绑定不一致")
 
