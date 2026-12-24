@@ -141,7 +141,7 @@ class WechatArticle:
         body = page.locator(BODY_EDITOR).first
         await expect(body).to_be_visible(timeout=30000)
         await body.click()
-        await body.press("ControlOrMeta+A")
+        await page.keyboard.press("ControlOrMeta+A")
         # clipboard HTML 粘贴让编辑器自行建模，保留标题、加粗、链接与图片位置。
         parts, insertions = [], []
         for part in self.document.parts:
@@ -156,7 +156,7 @@ class WechatArticle:
         await page.evaluate("""async html => navigator.clipboard.write([
             new ClipboardItem({'text/html': new Blob([html], {type: 'text/html'})})
         ])""", "".join(parts))
-        await body.press("ControlOrMeta+V")
+        await page.keyboard.press("ControlOrMeta+V")
 
         self.uploaded_images = []
         for index, (marker, image) in enumerate(insertions, 1):
@@ -185,7 +185,7 @@ class WechatArticle:
                         new ClipboardItem({'image/png': new Blob([bytes], {type: 'image/png'})})
                     ]);
                 }""", base64.b64encode(image.read_bytes()).decode("ascii"))
-                await body.press("ControlOrMeta+A")
+                await page.keyboard.press("ControlOrMeta+A")
                 # 撤销全选对正文的影响：重新把光标放回标记处再粘贴。
                 await body.evaluate("""(body, marker) => {
                     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
@@ -202,8 +202,8 @@ class WechatArticle:
                         return;
                     }
                 }""", marker)
-                await body.press("Backspace")
-                await body.press("ControlOrMeta+V")
+                await page.keyboard.press("Backspace")
+                await page.keyboard.press("ControlOrMeta+V")
             else:
                 image_input = page.locator('input[type="file"][accept*="image"]').last
                 await image_input.set_input_files(str(image))
@@ -373,7 +373,7 @@ class WechatArticle:
                 if self.debug and page is not None:
                     try:
                         screenshot = result_file.with_suffix(".error.png")
-                        await page.screenshot(path=str(screenshot), full_page=True)
+                        await page.screenshot(path=str(screenshot), full_page=False, timeout=15000)
                         result["screenshot"] = str(screenshot)
                     except Exception:
                         pass  # 截图失败不掩盖真实错误
