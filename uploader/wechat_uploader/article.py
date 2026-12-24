@@ -295,13 +295,25 @@ class WechatArticle:
             }""")
             await page.wait_for_timeout(2000)
             clicked_next = True
-        # 封面裁剪确认弹窗；不同账号可能不出现，仅在出现时点击。
-        try:
-            confirm = page.get_by_role("button", name="确认", exact=True)
-            if await confirm.count() and await confirm.last.is_visible():
-                await confirm.last.click()
-        except Exception:
-            pass
+        # 封面裁剪确认弹窗（编辑封面）；确认按钮在弹窗下方需滚动，用 JS 扫可见按钮
+        for _ in range(3):
+            r = await page.evaluate("""() => {
+              var texts = ['确认','完成','保存','确定'];
+              var els = Array.from(document.querySelectorAll('button, a, span, div')).filter(function(e){
+                var t = (e.innerText||'').trim();
+                if (texts.indexOf(t) === -1) return false;
+                var r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.y >= 0 && r.y < window.innerHeight;
+              });
+              if (!els.length) return 'not-found';
+              var e = els[els.length - 1];
+              e.scrollIntoView({block: 'center'});
+              e.click();
+              return e.innerText.trim();
+            }""")
+            if r == "not-found":
+                break
+            await page.wait_for_timeout(2500)
 
     async def main(self) -> dict:
         """填写并可发表；扫码验证由管理员完成，程序在二维码处暂停等待。"""
