@@ -202,6 +202,44 @@ async def _dismiss_autocomplete(page: Page):
         pass
 
 
+async def _open_upload_dialog(page: Page) -> bool:
+    """在已加载的 Studio 页上打开上传对话框（走 SPA 内点击，不再整页冷加载）。
+    成功返回 True。"""
+    if await page.locator("ytcp-uploader-dialog").count():
+        return True
+    for sel in ("#create-button", "ytcp-button#create-button",
+                "ytcp-text-dropdown-trigger:has-text('创建')", "ytcp-button:has-text('创建')",
+                "ytcp-text-dropdown-trigger:has-text('Create')"):
+        if await _click_if_present(page, sel, 4000):
+            break
+    await page.wait_for_timeout(1500)
+    for sel in ("tp-yt-paper-item:has-text('上传视频'), tp-yt-paper-item:has-text('Upload videos')",
+                "ytcp-text-dropdown-trigger:has-text('上传视频')"):
+        if await _click_if_present(page, sel, 5000):
+            break
+    await page.wait_for_timeout(2000)
+    return await page.locator("ytcp-uploader-dialog").count() > 0
+
+
+async def _locate_file_input(page: Page):
+    """找上传对话框里的文件输入框。Studio 页面里 input[type=file] 本来就存在，
+    直接用即可（set_input_files 对隐藏的 file input 也有效）——不要去点「创建/上传视频」，
+    那个路径在重 SPA 上每次点击都要等 actionability，实测白等 5 分钟。"""
+    file_input = page.locator("input[type='file']").first
+    for _ in range(12):  # 最多 ~60s
+        if await file_input.count():
+            return file_input
+        try:
+            btn = page.locator(
+                "ytcp-button:has-text('选择文件'), ytcp-button:has-text('Select files')").first
+            if await btn.count():
+                await btn.click(timeout=5000, force=True)
+        except Exception:
+            pass
+        await page.wait_for_timeout(2000)
+    return file_input
+
+
 async def _fill_editable(page: Page, selector: str, text: str):
     """填 YouTube Studio 的 contenteditable 富文本框（标题/简介），先清空再输入。
 
@@ -210,13 +248,29 @@ async def _fill_editable(page: Page, selector: str, text: str):
     后续“继续/发布”按钮，导致上传流程卡死。fill() 一次性写入不会逐字触发补全。"""
     box = page.locator(selector).first
     await box.wait_for(state="visible", timeout=30000)
-    await box.click()
-    await page.keyboard.press("Control+A")
-    await page.keyboard.press("Delete")
+    # 先直接 fill（最快）；失败再走点击/JS 聚焦（Studio 对话框入场动画会让 click 卡住）
+    filled = False
     try:
-        await box.fill(text)            # 一次性灌入，不逐字触发 # 话题自动补全
+        await box.fill(text, timeout=15000)
+        filled = True
     except Exception:
-        await box.type(text, delay=6)   # 个别 contenteditable 不支持 fill 时退回逐字输入
+        filled = False
+    if not filled:
+        try:
+            await box.click(timeout=8000)
+        except Exception:
+            # 元素被浮层/动画挡住导致可交互性检查失败时，直接用 JS 聚焦并写入
+            handle = await box.element_handle()
+            await page.evaluate(
+                """(el) => { if (el) { el.focus(); const sel = window.getSelection(); const range = document.createRange(); range.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(range); } }""",
+                handle,
+            )
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Delete")
+        try:
+            await box.fill(text)            # 一次性灌入，不逐字触发 # 话题自动补全
+        except Exception:
+            await box.type(text, delay=6)   # 个别 contenteditable 不支持 fill 时退回逐字输入
     await page.wait_for_timeout(400)
     await _dismiss_autocomplete(page)   # 收尾关掉可能弹出的补全浮层
 
@@ -281,30 +335,30 @@ class YouTubeVideo(BaseVideoUploader):
             page = context.pages[0] if context.pages else await context.new_page()
         else:
             should_close = False  # 常驻浏览器传入，用完不关窗口，只关任务页
-            page = await context.new_page()
+            # 复用常驻窗口里已经热着的 Studio 标签页，避免每次冷加载（实测省 ~10 分钟）
+            warm = None
+            for pg in context.pages:
+                if "studio.youtube.com" in (pg.url or ""):
+                    warm = pg
+                    break
+            page = warm or await context.new_page()
         video_url = ""
         page.set_default_timeout(60000)
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
-        try:
-            await page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=120000)
-        except Exception:
-            # 代理冷加载慢，domcontentloaded 超时就降级为 commit 后靠后续等待兜底
-            await page.goto(UPLOAD_URL, wait_until="commit", timeout=120000)
-        await page.wait_for_timeout(5000)
+        # 上传对话框：热页面直接用（别整页冷加载）；否则走一次导航
+        if "studio.youtube.com" not in (page.url or ""):
+            try:
+                await page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=60000)
+            except Exception:
+                await page.goto(UPLOAD_URL, wait_until="commit", timeout=60000)
+        await page.wait_for_timeout(3000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
             await _release_context(context, should_close, page=page)
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
-        # 1) 选择视频文件（新版 Studio 的上传对话框要先点「选择文件」才挂上 input[type=file]）
-        file_input = page.locator('input[type="file"]').first
-        for _ in range(24):  # 最多 ~120s
-            if await file_input.count():
-                break
-            if not await _click_if_present(
-                    page, "ytcp-button:has-text('选择文件'), ytcp-button:has-text('Select files')", 5000):
-                await page.wait_for_timeout(5000)
-            await page.wait_for_timeout(2000)
+        # 1) 选择视频文件
+        file_input = await _locate_file_input(page)
         await file_input.wait_for(state="attached", timeout=60000)
         await file_input.set_input_files(self.file_path)
 

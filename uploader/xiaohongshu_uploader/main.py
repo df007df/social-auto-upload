@@ -96,13 +96,25 @@ async def _open_xhs_qrcode_panel(page: Page) -> None:
     await login_box.wait_for(state="visible", timeout=30000)
 
     scan_text = login_box.locator("div:has-text('扫一扫')").first
-    if await scan_text.count():
+    if await scan_text.count() and await scan_text.is_visible():
         return
 
-    switch_img = login_box.locator(XHS_LOGIN_SWITCH_SELECTOR).first
-    await switch_img.wait_for(state="visible", timeout=10000)
-    await switch_img.click()
-    await login_box.locator("div:has-text('扫一扫')").first.wait_for(state="visible", timeout=10000)
+    # 页面改版后点击切换二维码面板时 DOM 会重挂载，旧定位器竞态失效；
+    # 改为整页等扫一扫文本并重试点击，最多 5 次。
+    for _ in range(5):
+        switch_img = login_box.locator(XHS_LOGIN_SWITCH_SELECTOR).first
+        try:
+            await switch_img.wait_for(state="visible", timeout=10000)
+            await switch_img.click()
+        except Exception:
+            pass
+        scan_text = page.locator("div:has-text('扫一扫')").first
+        try:
+            await scan_text.wait_for(state="visible", timeout=10000)
+            return
+        except Exception:
+            continue
+    raise RuntimeError("切换小红书扫码登录面板失败：未出现扫一扫入口")
 
 
 async def _find_xhs_qrcode_locator(page: Page):
@@ -180,19 +192,32 @@ async def cookie_auth(account_file):
 
     async with async_playwright() as playwright:
         if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH)
+            browser = await playwright.chromium.launch(headless=False, executable_path=LOCAL_CHROME_PATH)
         else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+            # 持久化 profile：缓存热启动解决 SPA 冷加载极慢；有头真实 Chrome（channel chromium+stealth 触发风控）
+            profile_dir = Path.home() / ".social-auto-upload" / "chrome-profile-xiaohongshu"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            browser = await playwright.chromium.launch_persistent_context(
+                str(profile_dir),
+                channel="chrome",
+                headless=False,
+                args=["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble"],
+                viewport=None,  # 跟随窗口大小
+            )
         try:
-            context = await browser.new_context(storage_state=account_file)
-            context = await set_init_script(context)
+            context = browser
+            page = await context.new_page()
+            # stealth.min.js 反而触发风控，不注入
+            # context = await set_init_script(context)
             page = await context.new_page()
             await page.goto(
                 _build_xhs_creator_url(
                     "/publish/publish?from=homepage&target=video"
-                )
+                ),
+                wait_until="domcontentloaded",
+                timeout=60000,
             )
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(5000)
 
             if page.url.startswith(_build_xhs_creator_url("/login")):
                 xiaohongshu_logger.info(_msg("🥹", "cookie 已失效，得重新登录一下"))
@@ -213,7 +238,7 @@ async def cookie_auth(account_file):
             xiaohongshu_logger.warning(_msg("😵", f"cookie 校验时出错，按失效处理: {exc}"))
             return False
         finally:
-            await browser.close()
+            await context.close()
 
 
 async def xiaohongshu_setup(
@@ -253,9 +278,10 @@ async def xiaohongshu_cookie_gen(
     account_path.parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+        browser = await playwright.chromium.launch(headless=headless)
         context = await browser.new_context()
-        context = await set_init_script(context)
+        # patchright 已内置隐身，额外注入 stealth.min.js 反而触发小红书风控 300012，不再注入
+        # context = await set_init_script(context)
         qrcode_path = None
         qrcode_info = None
         result = _build_login_result(False, "failed", "小红书登录失败", account_file)
@@ -326,8 +352,8 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
     async def validate_base_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成小红书登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
-            raise RuntimeError(f"cookie文件已失效，请先完成小红书登录: {self.account_file}")
+        # cookie 有效性已在 CLI 启动时验证过（xiaohongshu_setup）；这里再起一次浏览器重复校验
+        # 会让持久化 profile 被连续开关，容易卡锁，故跳过。
 
         if self.publish_strategy not in {
             XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE,
@@ -410,6 +436,7 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
 
     async def fill_title(self, page: Page) -> None:
         title_container = page.locator('input[placeholder*="填写标题"]')
+        await title_container.wait_for(state="visible", timeout=180000)
         await title_container.fill(self.title[:20])
 
     async def fill_desc(self, page: Page) -> None:
@@ -417,6 +444,7 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             return
 
         desc = page.locator('p[data-placeholder*="输入正文描述"]')
+        await desc.wait_for(state="visible", timeout=120000)
         await desc.click()
         await page.keyboard.press("Backspace")
         await page.keyboard.press("Control+KeyA")
@@ -626,9 +654,12 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         publish_url = _build_xhs_creator_url(
             "/publish/publish?from=homepage&target=video"
         )
-        await page.goto(publish_url)
-        await page.wait_for_url(publish_url)
-        await page.locator("div[class^='upload-content'] input[class='upload-input']").set_input_files(self.file_path)
+        await page.goto(publish_url, wait_until="domcontentloaded", timeout=120000)
+        await page.wait_for_url(publish_url, timeout=60000)
+        # 冷启动渲染可能超过一分钟，等待上传控件出现后再塞文件
+        upload_input = page.locator("div[class^='upload-content'] input[class='upload-input']")
+        await upload_input.wait_for(state="attached", timeout=180000)
+        await upload_input.set_input_files(self.file_path, timeout=120000)
 
         while True:
             try:
@@ -675,7 +706,10 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
 
         # await self.set_location(page, "青岛市")
 
-        await self.check_original_declaration(page)
+        # 手动模式（默认）：不自动点发布，来源声明也留给主人在页面里自己选
+        manual_publish = os.getenv("SAU_XHS_AUTO_PUBLISH", "0") != "1"
+        if not manual_publish:
+            await self.check_original_declaration(page)
 
         if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_xiaohongshu(page, self.publish_date)
@@ -698,16 +732,29 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
                     await page.screenshot(full_page=True)
                 await asyncio.sleep(0.5)
 
+    XHS_PERSISTENT_PROFILE = Path.home() / ".social-auto-upload" / "chrome-profile-xiaohongshu"
+
+    async def _launch_persistent(self, playwright: Playwright):
+        """固定 user-data-dir 持久化 profile：缓存热启动，解决冷加载极慢；登录态也存在 profile 里。"""
+        profile_dir = Path(self.XHS_PERSISTENT_PROFILE)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        context = await playwright.chromium.launch_persistent_context(
+            str(profile_dir),
+            channel="chrome",
+            headless=False,
+            permissions=["geolocation"],
+            args=["--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble"],
+            viewport=None,  # 跟随窗口大小
+        )
+        return context
+
     async def upload(self, playwright: Playwright) -> None:
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
-        context = await browser.new_context(
-            permissions=["geolocation"],
-            storage_state=self.account_file,
-        )
-        context = await set_init_script(context)
+        context = await self._launch_persistent(playwright)
+        # stealth.min.js 反而触发风控 300012，不注入
+        # context = await set_init_script(context)
 
         try:
             page = await context.new_page()
@@ -716,7 +763,6 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
             xiaohongshu_logger.success(_msg("🥳", "cookie 更新完毕"))
         finally:
             await context.close()
-            await browser.close()
 
     async def xiaohongshu_upload_video(self):
         async with async_playwright() as playwright:
@@ -774,8 +820,8 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         publish_url = _build_xhs_creator_url(
             "/publish/publish?from=homepage&target=image"
         )
-        await page.goto(publish_url)
-        await page.wait_for_url(publish_url)
+        await page.goto(publish_url, wait_until="domcontentloaded", timeout=120000)
+        await page.wait_for_url(publish_url, timeout=60000)
 
         upload_input = page.locator('input[type="file"][accept*="image"]').first
         if not await upload_input.count():
@@ -825,12 +871,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、图片和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "图文上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
-        context = await browser.new_context(
-            permissions=["geolocation"],
-            storage_state=self.account_file,
-        )
-        context = await set_init_script(context)
+        context = await self._launch_persistent(playwright)
 
         try:
             page = await context.new_page()
@@ -839,7 +880,6 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
             xiaohongshu_logger.success(_msg("🥳", "cookie 更新完毕"))
         finally:
             await context.close()
-            await browser.close()
 
     async def xiaohongshu_upload_note(self):
         async with async_playwright() as playwright:
