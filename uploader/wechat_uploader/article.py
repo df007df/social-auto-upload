@@ -245,6 +245,10 @@ class WechatArticle:
                 response = await _goto_tolerant(page, article_url)
                 if response is not None and response.status >= 400:
                     raise RuntimeError(f"微信公众号图文编辑器访问失败，HTTP {response.status}")
+                # 编辑器页有阻塞的同步脚本，DOMContentLoaded 长时间不触发（实测 commit 后
+                # ~98s 才挂载表单），不能等 load 事件，直接长超时等标题编辑器出现；
+                # 账号一致性校验放在表单挂载之后（昵称此时才渲染）。
+                await expect(page.locator(TITLE_EDITOR).first).to_be_visible(timeout=240000)
                 if await read_wechat_identity(page) != self.identity:
                     raise RuntimeError("微信公众号编辑器账号与本地绑定不一致")
 
