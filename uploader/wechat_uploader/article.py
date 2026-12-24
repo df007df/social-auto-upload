@@ -235,7 +235,8 @@ class WechatArticle:
         # 封面 "+" 框用真实鼠标点击才会弹出选图菜单；DOM click 实测无效。
         cover_box = page.locator('.appmsg_cover, .cover, [class*="cover_area"]').first
         await cover_box.click(position={"x": 20, "y": 20})
-        await page.get_by_text("从图片库选择", exact=True).click()
+        # 菜单里有隐藏的重复项，严格模式会报"resolved to N elements"，取第一个可点的
+        await page.get_by_text("从图片库选择", exact=True).first.click()
         file_input = page.locator('.js_upload_btn_container input[type="file"]').first
         await expect(file_input).to_have_count(1, timeout=15000)
         await file_input.set_input_files(str(self.cover))
