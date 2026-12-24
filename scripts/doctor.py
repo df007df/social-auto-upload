@@ -42,6 +42,8 @@ BINDINGS: dict[str, tuple[str, str, str]] = {
     "tencent": ("chrome-profile-tencent", "tencent", "weixin.qq.com"),
     "zhihu": ("chrome-profile-zhihu", "zhihu", "zhihu.com"),
     "youtube": ("chrome-profile-youtube", "youtube", "youtube.com"),
+    # 公众号没有持久 profile（storage_state 会话），profile 列显示 "-"
+    "wechat": ("-", "wechat", "mp.weixin.qq.com"),
 }
 
 
