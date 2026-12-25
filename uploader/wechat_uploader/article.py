@@ -297,32 +297,41 @@ class WechatArticle:
             clicked_next = True
         # 封面裁剪确认弹窗（编辑封面）很高，确认按钮在视口下方；枚举全页匹配（不按视口过滤），
         # scrollIntoView 后点击。
+        # 裁剪器可能内嵌 iframe，确认按钮要在主文档+所有 iframe 里扫
         for _ in range(3):
-            r = await page.evaluate("""() => {
-              var texts = ['确认','完成','保存','确定'];
-              var els = Array.from(document.querySelectorAll('button, a, span, div')).filter(function(e){
-                var t = (e.innerText||'').trim();
-                if (texts.indexOf(t) === -1) return false;
-                var r = e.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              });
-              if (!els.length) return {found: false, candidates: []};
-              var info = els.map(function(e){
-                var rr = e.getBoundingClientRect();
-                return {t: e.innerText.trim(), x: Math.round(rr.x), y: Math.round(rr.y)};
-              }).slice(0, 8);
-              var e = els[els.length - 1];
-              e.scrollIntoView({block: 'center'});
-              e.click();
-              return {found: true, clicked: info, clickedWhat: e.innerText.trim()};
-            }""")
-            cands = r.get("candidates", [])
-            print("候选确认按钮:", json.dumps(cands, ensure_ascii=False), flush=True)
-            if not r.get("found"):
-                print("裁剪确认按钮未找到", flush=True)
+            clicked = False
+            for fr in page.frames:
+                try:
+                    r = await fr.evaluate("""() => {
+                      var texts = ['确认','完成','保存','确定'];
+                      var els = Array.from(document.querySelectorAll('button, a, span, div')).filter(function(e){
+                        var t = (e.innerText||'').trim();
+                        if (texts.indexOf(t) === -1) return false;
+                        var r = e.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                      });
+                      if (!els.length) return {found: false, candidates: []};
+                      var info = els.map(function(e){
+                        var rr = e.getBoundingClientRect();
+                        return {t: e.innerText.trim(), x: Math.round(rr.x), y: Math.round(rr.y)};
+                      }).slice(0, 8);
+                      var e = els[els.length - 1];
+                      e.scrollIntoView({block: 'center'});
+                      e.click();
+                      return {found: true, clicked: info, clickedWhat: e.innerText.trim()};
+                    }""")
+                except Exception:
+                    continue
+                if r and r.get("found"):
+                    print("候选确认按钮:", json.dumps(r.get("candidates"), ensure_ascii=False), flush=True)
+                    print("已点击:", r.get("clickedWhat"), flush=True)
+                    clicked = True
+                    break
+            if clicked:
+                await page.wait_for_timeout(2500)
+            else:
+                print("裁剪确认按钮未找到（含 iframe）", flush=True)
                 break
-            print("已点击:", r.get("clickedWhat"), flush=True)
-            await page.wait_for_timeout(2500)
 
     async def main(self) -> dict:
         """填写并可发表；扫码验证由管理员完成，程序在二维码处暂停等待。"""
